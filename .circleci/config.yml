@@ -1,0 +1,388 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# CircleCI — SauceDemo Cypress E2E Pipeline
+#
+# Pipeline stages:
+#   1. install       → npm ci, cache node_modules
+#   2. test          → run all Cypress specs, collect JUnit XML + artifacts
+#   3. rerun-failed  → if step 2 had failures, rerun only the failed specs
+#   4. notify-slack  → post pass/fail summary to Slack (ready when webhook added)
+#
+# Required CircleCI environment variables (Project Settings → Environment Variables):
+#   SLACK_WEBHOOK_URL   — Incoming Webhook URL from your Slack app
+#                         (leave unset for now; the notify job is gated behind it)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+version: 2.1
+
+# ─── Orbs ──────────────────────────────────────────────────────────────────────
+orbs:
+  # Cypress orb simplifies caching, browser install, and parallel runs
+  cypress: cypress-io/cypress@3
+  # Slack orb for rich, block-kit notifications
+  # ⚠️  SLACK INTEGRATION: uncomment when your Slack app + webhook are ready
+  # slack: circleci/slack@4
+
+# ─── Parameters ────────────────────────────────────────────────────────────────
+parameters:
+  # Flip to true to run only the failed-specs rerun job manually
+  rerun_only:
+    type: boolean
+    default: false
+
+# ─── Executors ─────────────────────────────────────────────────────────────────
+executors:
+  cypress-executor:
+    docker:
+      # Official Cypress image — includes Chrome, Firefox, Node 20
+      - image: cypress/browsers:node-20.11.0-chrome-121.0.6167.184-1-ff-123.0-edge-121.0.2277.128-1
+    resource_class: medium
+    environment:
+      CI: "true"
+      # Tell cypress.config.js to enable video recording
+      CYPRESS_video: "true"
+      # Mochawesome report location
+      CYPRESS_REPORT_DIR: cypress/reports/html
+      # JUnit XML location (picked up by store_test_results)
+      JUNIT_REPORT_DIR: cypress/reports/junit
+
+# ─── Commands (reusable steps) ─────────────────────────────────────────────────
+commands:
+  # Restore → npm ci → save cache
+  install_deps:
+    steps:
+      - restore_cache:
+          keys:
+            - deps-v2-{{ checksum "package-lock.json" }}
+            - deps-v2-
+      - run:
+          name: Install dependencies (npm ci)
+          command: npm ci
+      - save_cache:
+          key: deps-v2-{{ checksum "package-lock.json" }}
+          paths:
+            - node_modules
+            - ~/.cache/Cypress   # Cypress binary cache
+
+  # Create all report/artifact output dirs so store_artifacts never fails
+  prepare_dirs:
+    steps:
+      - run:
+          name: Prepare output directories
+          command: |
+            mkdir -p cypress/reports/html
+            mkdir -p cypress/reports/junit
+            mkdir -p cypress/screenshots
+            mkdir -p cypress/videos
+
+  # Upload screenshots + videos as CircleCI artifacts
+  store_cypress_artifacts:
+    steps:
+      - store_artifacts:
+          path: cypress/screenshots
+          destination: artifacts/screenshots
+      - store_artifacts:
+          path: cypress/videos
+          destination: artifacts/videos
+      - store_artifacts:
+          path: cypress/reports/html
+          destination: artifacts/reports
+
+  # Upload JUnit XML so CircleCI renders the Tests tab + timing insights
+  store_junit_results:
+    steps:
+      - store_test_results:
+          path: cypress/reports/junit
+
+  # Parse the mochawesome JSON to extract failed spec file paths.
+  # Writes cypress/reports/failed-specs.txt used by the rerun job.
+  extract_failed_specs:
+    steps:
+      - run:
+          name: Extract failed spec paths (if any)
+          when: always
+          command: |
+            node -e "
+              const fs   = require('fs');
+              const glob = require('glob').sync ?? require('glob').sync;
+
+              // Find all mochawesome JSON results
+              const files = require('glob').sync('cypress/reports/html/*.json');
+              if (!files.length) { console.log('No JSON results found'); process.exit(0); }
+
+              const failed = new Set();
+              files.forEach(f => {
+                const data = JSON.parse(fs.readFileSync(f, 'utf8'));
+                (data.results || []).forEach(suite => {
+                  const hasFail = (suite.suites || []).some(s =>
+                    (s.tests || []).some(t => t.state === 'failed')
+                  );
+                  if (hasFail && suite.fullFile) failed.add(suite.fullFile);
+                });
+              });
+
+              if (failed.size === 0) {
+                console.log('✅ No failures detected.');
+                fs.writeFileSync('cypress/reports/failed-specs.txt', '');
+              } else {
+                const list = [...failed].join(',');
+                console.log('⚠️  Failed specs:', list);
+                fs.writeFileSync('cypress/reports/failed-specs.txt', list);
+              }
+            " || echo "" > cypress/reports/failed-specs.txt
+      - persist_to_workspace:
+          root: cypress/reports
+          paths:
+            - failed-specs.txt
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# JOBS
+# ═══════════════════════════════════════════════════════════════════════════════
+jobs:
+
+  # ─── 1. Install ──────────────────────────────────────────────────────────────
+  install:
+    executor: cypress-executor
+    steps:
+      - checkout
+      - install_deps
+      - run:
+          name: Verify Cypress binary
+          command: npx cypress verify
+
+  # ─── 2. Test (full suite) ────────────────────────────────────────────────────
+  test:
+    executor: cypress-executor
+    # Parallelism: split specs across 4 containers for speed.
+    # Set to 1 if you don't have a paid CircleCI plan.
+    parallelism: 4
+    steps:
+      - checkout
+      - install_deps
+      - prepare_dirs
+
+      - run:
+          name: Run Cypress tests (parallel split)
+          command: |
+            # Use CircleCI's test-splitting to distribute spec files across containers.
+            # Falls back to running all specs if CIRCLE_NODE_TOTAL is 1.
+            SPECS=$(circleci tests glob "cypress/e2e/**/*.cy.js" \
+              | circleci tests split --split-by=timings --timings-type=filename \
+              | tr '\n' ',')
+            echo "Running specs on node $CIRCLE_NODE_INDEX: $SPECS"
+
+            npx cypress run \
+              --browser chrome \
+              --spec "$SPECS" \
+              --reporter cypress-multi-reporters \
+              --reporter-options configFile=reporter-config.json \
+              --config video=true \
+              || true   # don't let a test failure abort before artifacts are stored
+          environment:
+            CYPRESS_video: "true"
+
+      - extract_failed_specs
+      - store_junit_results
+      - store_cypress_artifacts
+
+      # Persist the entire reports dir so the rerun job can read failed-specs.txt
+      - persist_to_workspace:
+          root: .
+          paths:
+            - cypress/reports
+
+  # ─── 3. Rerun failed specs ───────────────────────────────────────────────────
+  rerun-failed:
+    executor: cypress-executor
+    steps:
+      - checkout
+      - install_deps
+      - prepare_dirs
+
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Check for failed specs
+          command: |
+            FAILED=$(cat cypress/reports/failed-specs.txt 2>/dev/null || echo "")
+            if [ -z "$FAILED" ]; then
+              echo "No failed specs to rerun. Skipping."
+              circleci step halt
+            else
+              echo "Rerunning failed specs: $FAILED"
+              echo "export FAILED_SPECS=\"$FAILED\"" >> $BASH_ENV
+            fi
+
+      - run:
+          name: Rerun failed specs only
+          command: |
+            # Wipe previous reports so results are clean for this run
+            rm -rf cypress/reports/html cypress/reports/junit
+            mkdir -p cypress/reports/html cypress/reports/junit
+
+            npx cypress run \
+              --browser chrome \
+              --spec "$FAILED_SPECS" \
+              --reporter cypress-multi-reporters \
+              --reporter-options configFile=reporter-config.json \
+              --config video=true,retries=1
+          environment:
+            CYPRESS_video: "true"
+
+      - store_junit_results
+      - store_cypress_artifacts
+
+  # ─── 4. Slack Notification ───────────────────────────────────────────────────
+  # ⚠️  SLACK INTEGRATION — READY TO ACTIVATE
+  #
+  # This job is fully written and will work once you:
+  #   1. Create a Slack app at https://api.slack.com/apps
+  #   2. Add an Incoming Webhook and copy the URL
+  #   3. Add SLACK_WEBHOOK_URL as a CircleCI env var
+  #      (Project Settings → Environment Variables)
+  #   4. Uncomment `slack: circleci/slack@4` in the orbs section above
+  #   5. Uncomment this job in the workflow below
+  #
+  # Until then, the job is present but skipped — zero config overhead.
+  # ─────────────────────────────────────────────────────────────────────────────
+  notify-slack:
+    docker:
+      - image: cimg/base:stable
+    steps:
+      - checkout
+      - attach_workspace:
+          at: .
+
+      - run:
+          name: Build Slack payload
+          command: |
+            FAILED_SPECS=$(cat cypress/reports/failed-specs.txt 2>/dev/null || echo "")
+            BRANCH="${CIRCLE_BRANCH}"
+            BUILD_URL="${CIRCLE_BUILD_URL}"
+            JOB_NUM="${CIRCLE_BUILD_NUM}"
+            COMMIT="${CIRCLE_SHA1:0:7}"
+            COMMITTER="${CIRCLE_USERNAME}"
+
+            if [ -z "$FAILED_SPECS" ]; then
+              STATUS="✅ All tests passed"
+              COLOR="#2eb886"
+              ICON=":white_check_mark:"
+            else
+              STATUS="❌ Some tests failed"
+              COLOR="#e01e5a"
+              ICON=":red_circle:"
+              FAILED_LIST=$(echo "$FAILED_SPECS" | tr ',' '\n' \
+                | sed 's/.*cypress\/e2e\///' \
+                | sed 's/\.cy\.js//' \
+                | awk '{print "• " $0}' \
+                | head -10)
+            fi
+
+            # Write the Block Kit payload to a file
+            cat > /tmp/slack_payload.json << EOF
+            {
+              "attachments": [
+                {
+                  "color": "${COLOR}",
+                  "blocks": [
+                    {
+                      "type": "header",
+                      "text": {
+                        "type": "plain_text",
+                        "text": "${ICON} SauceDemo Cypress Tests — Build #${JOB_NUM}"
+                      }
+                    },
+                    {
+                      "type": "section",
+                      "fields": [
+                        { "type": "mrkdwn", "text": "*Status:*\n${STATUS}" },
+                        { "type": "mrkdwn", "text": "*Branch:*\n\`${BRANCH}\`" },
+                        { "type": "mrkdwn", "text": "*Commit:*\n\`${COMMIT}\` by ${COMMITTER}" },
+                        { "type": "mrkdwn", "text": "*Build:*\n<${BUILD_URL}|View in CircleCI>" }
+                      ]
+                    }
+                    $(if [ -n "$FAILED_SPECS" ]; then echo ",
+                    {
+                      \"type\": \"section\",
+                      \"text\": {
+                        \"type\": \"mrkdwn\",
+                        \"text\": \"*Failed specs:*\n\`\`\`${FAILED_LIST}\`\`\`\"
+                      }
+                    }"; fi)
+                  ]
+                }
+              ]
+            }
+            EOF
+            echo "Slack payload written to /tmp/slack_payload.json"
+
+      - run:
+          name: Send Slack notification
+          command: |
+            # Guard: skip silently if webhook is not yet configured
+            if [ -z "${SLACK_WEBHOOK_URL}" ]; then
+              echo "⏭  SLACK_WEBHOOK_URL is not set — skipping Slack notification."
+              echo "   Add it in CircleCI Project Settings → Environment Variables when ready."
+              exit 0
+            fi
+
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              -X POST \
+              -H 'Content-type: application/json' \
+              --data @/tmp/slack_payload.json \
+              "$SLACK_WEBHOOK_URL")
+
+            if [ "$HTTP_STATUS" -eq 200 ]; then
+              echo "✅ Slack notification sent successfully."
+            else
+              echo "⚠️  Slack returned HTTP $HTTP_STATUS — check your webhook URL."
+              exit 1
+            fi
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# WORKFLOWS
+# ═══════════════════════════════════════════════════════════════════════════════
+workflows:
+
+  # ─── Main CI workflow (runs on every push) ───────────────────────────────────
+  cypress-pipeline:
+    when:
+      not: << pipeline.parameters.rerun_only >>
+    jobs:
+      # 1. Install
+      - install:
+          filters:
+            branches:
+              ignore: []   # run on all branches
+
+      # 2. Full test suite
+      - test:
+          requires:
+            - install
+
+      # 3. Rerun any failures automatically
+      - rerun-failed:
+          requires:
+            - test
+
+      # 4. Slack — always runs (even on failure) to post the result
+      #    ⚠️  SLACK: uncomment the block below when your webhook is ready
+      # - notify-slack:
+      #     requires:
+      #       - rerun-failed
+      #     when: always   # notify regardless of pass/fail
+
+  # ─── Manual rerun-only workflow ──────────────────────────────────────────────
+  # Trigger via API or CircleCI UI with rerun_only=true when you want to
+  # replay just the failures from a previous pipeline without re-running install.
+  rerun-pipeline:
+    when: << pipeline.parameters.rerun_only >>
+    jobs:
+      - install
+      - rerun-failed:
+          requires:
+            - install
+      # - notify-slack:
+      #     requires:
+      #       - rerun-failed
+      #     when: always

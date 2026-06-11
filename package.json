@@ -1,0 +1,31 @@
+{
+  "name": "saucedemo-cypress-framework",
+  "version": "1.0.0",
+  "description": "Complete Cypress E2E test framework for SauceDemo (Swag Labs)",
+  "scripts": {
+    "cy:open": "cypress open",
+    "cy:run": "cypress run",
+    "cy:run:chrome": "cypress run --browser chrome",
+    "cy:run:firefox": "cypress run --browser firefox",
+    "cy:run:headed": "cypress run --headed",
+    "cy:run:login": "cypress run --spec 'cypress/e2e/login.cy.js'",
+    "cy:run:inventory": "cypress run --spec 'cypress/e2e/inventory.cy.js'",
+    "cy:run:cart": "cypress run --spec 'cypress/e2e/cart.cy.js'",
+    "cy:run:checkout": "cypress run --spec 'cypress/e2e/checkout.cy.js'",
+    "cy:run:e2e": "cypress run --spec 'cypress/e2e/e2e_purchase_flow.cy.js'",
+    "report:merge": "mochawesome-merge cypress/reports/mochawesome/*.json > cypress/reports/mochawesome/merged.json",
+    "report:generate": "marge cypress/reports/mochawesome/merged.json -f report -o cypress/reports/html",
+    "report:full": "npm run report:merge && npm run report:generate"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "cypress": "^13.6.0",
+    "mochawesome": "^7.1.3",
+    "mochawesome-merge": "^4.3.0",
+    "mochawesome-report-generator": "^6.2.0",
+    "cypress-mochawesome-reporter": "^3.8.2",
+    "@faker-js/faker": "^8.3.1"
+  },
+  "author": "QA Team",
+  "license": "MIT"
+}

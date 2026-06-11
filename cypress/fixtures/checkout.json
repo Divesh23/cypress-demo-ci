@@ -1,0 +1,32 @@
+{
+  "validCustomer": {
+    "firstName": "John",
+    "lastName": "Doe",
+    "postalCode": "12345"
+  },
+  "anotherValidCustomer": {
+    "firstName": "Jane",
+    "lastName": "Smith",
+    "postalCode": "90210"
+  },
+  "invalidCustomers": {
+    "missing_first_name": {
+      "firstName": "",
+      "lastName": "Doe",
+      "postalCode": "12345",
+      "expectedError": "Error: First Name is required"
+    },
+    "missing_last_name": {
+      "firstName": "John",
+      "lastName": "",
+      "postalCode": "12345",
+      "expectedError": "Error: Last Name is required"
+    },
+    "missing_postal_code": {
+      "firstName": "John",
+      "lastName": "Doe",
+      "postalCode": "",
+      "expectedError": "Error: Postal Code is required"
+    }
+  }
+}
